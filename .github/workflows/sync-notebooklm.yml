@@ -1,0 +1,78 @@
+name: Sync docs to NotebookLM
+
+# No pull_request triggers: this workflow reads repository secrets.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "readme.md"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List the files without uploading
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Two runs at once would upload the same file twice.
+concurrency:
+  group: sync-notebooklm
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'mcphcloud/mcph' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      DRY_RUN: ${{ inputs.dry_run || false }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore sync state
+        uses: actions/cache/restore@v4
+        with:
+          path: .nlm_sync_state.json
+          key: nlm-sync-state-${{ github.run_id }}
+          restore-keys: nlm-sync-state-
+
+      - name: Stage files
+        run: |
+          mkdir .nlm_stage
+          cp -RP docs .nlm_stage/docs
+          find . -maxdepth 1 -type f -iname readme.md -exec cp {} .nlm_stage/README.md \;
+
+      - name: Sync
+        env:
+          CLIENT_ID: ${{ secrets.GCLOUD_OAUTH_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.GCLOUD_OAUTH_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.GCLOUD_OAUTH_REFRESH_TOKEN }}
+          NOTEBOOKLM_UPLOAD_ENDPOINT: ${{ secrets.NOTEBOOKLM_UPLOAD_ENDPOINT }}
+          GCLOUD_PROJECT_ID: ${{ secrets.GCLOUD_PROJECT_ID }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 scripts/sync_dir_to_notebooklm.py --dir .nlm_stage --dry-run
+            exit 0
+          fi
+          # Secrets go to curl on stdin so they never appear in the process list.
+          response=$(jq -rn '"client_id=\(env.CLIENT_ID|@uri)&client_secret=\(env.CLIENT_SECRET|@uri)&refresh_token=\(env.REFRESH_TOKEN|@uri)&grant_type=refresh_token"' |
+            curl -sS --data @- https://oauth2.googleapis.com/token)
+          token=$(jq -r '.access_token // empty' <<<"$response")
+          if [ -z "$token" ]; then
+            echo "::error::Token exchange failed: $(jq -r '.error // "unknown"' <<<"$response")"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          NOTEBOOK_ACCESS_TOKEN="$token" python3 scripts/sync_dir_to_notebooklm.py --dir .nlm_stage
+
+      - name: Save sync state
+        if: always() && env.DRY_RUN != 'true' && hashFiles('.nlm_sync_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .nlm_sync_state.json
+          key: nlm-sync-state-${{ github.run_id }}-${{ github.run_attempt }}
